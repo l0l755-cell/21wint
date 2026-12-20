@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Зимний двор · хрущёвки · Quest 2 VR</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+  #info {
+    position: absolute; top: 20px; left: 20px; color: #e0e0ff;
+    background: rgba(10,5,20,0.6); padding: 8px 18px; border-radius: 40px;
+    border: 1px solid #b37aff; font-size: 14px; z-index: 100;
+    text-shadow: 0 0 8px #b37aff; pointer-events: none;
+  }
+  #vrButton {
+    position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+    padding: 16px 36px; font-size: 20px; font-weight: bold;
+    background: linear-gradient(135deg, #7a3aff, #b37aff);
+    color: white; border: none; border-radius: 50px; cursor: pointer; z-index: 200;
+    box-shadow: 0 0 30px rgba(180,130,255,0.8);
+  }
+  #vrButton:hover { box-shadow: 0 0 50px rgba(180,130,255,1); }
+</style>
+</head>
+<body>
+<div id="info">❄️ ЗИМА 2021 · ХРУЩЁВКИ · VR QUEST 2</div>
+<button id="vrButton">ВОЙТИ В VR</button>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+
+// ============================================================
+//  ПАРАМЕТРЫ ГЕНЕРАЦИИ  (поменяй SEED — получишь другой двор)
+// ============================================================
+const SEED = 20211231;
+const WORLD_RADIUS = 22;        // радиус двора
+const HOUSE_COUNT = 14;         // количество хрущёвок
+const FLOORS = 5;               // этажность хрущёвки
+const FLOOR_H = 2.8;            // высота этажа
+const HOUSE_W = 12;             // длина хрущёвки
+const HOUSE_D = 9;              // глубина
+const HOUSE_H = FLOORS * FLOOR_H; // ~14 м
+const ENTRANCES = 3;            // подъездов на дом
+const WIN_PER_ENTRANCE = 3;     // окон на подъезд по фасаду
+
+// ============================================================
+//  PRNG (mulberry32)
+// ============================================================
+function mulberry32(a) {
+  return function() {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(SEED);
+const rand = (min, max) => min + rng() * (max - min);
+const randInt = (min, max) => Math.floor(rand(min, max + 1));
+
+// ============================================================
+//  СЦЕНА / РЕНДЕР
+// ============================================================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a0a1a);
+scene.fog = new THREE.FogExp2(0x0a0a1a, 0.014);
+
+const camera = new THREE.PerspectiveCamera(72, window.innerWidth/window.innerHeight, 0.1, 120);
+
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance'
+});
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.xr.enabled = true;
+renderer.shadowMap.enabled = false; // тени отключены — главная оптимизация для Quest 2
+renderer.xr.setFramebufferScaleFactor(0.85); // снижаем разрешение рендера VR
+document.body.appendChild(renderer.domElement);
+
+// ============================================================
+//  VR КНОПКА
+// ============================================================
+const customButton = document.getElementById('vrButton');
+customButton.addEventListener('click', () => {
+  navigator.xr.requestSession('immersive-vr', {
+    optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+  }).then(session => {
+    renderer.xr.setSession(session);
+    customButton.style.display = 'none';
+  });
+});
+
+// ============================================================
+//  СВЕТ (очень экономно — 1 ambient + 1 directional)
+// ============================================================
+scene.add(new THREE.AmbientLight(0x404066, 1.4));
+
+const moon = new THREE.DirectionalLight(0xccbbff, 0.6);
+moon.position.set(-15, 30, 8);
+scene.add(moon);
+
+// ============================================================
+//  ЗЕМЛЯ (снег)
+// ============================================================
+const groundMat = new THREE.MeshStandardMaterial({
+  color: 0xe0e8ff,
+  roughness: 0.95,
+  metalness: 0.02
+});
+const ground = new THREE.Mesh(new THREE.CircleGeometry(WORLD_RADIUS + 8, 32), groundMat);
+ground.rotation.x = -Math.PI/2;
+scene.add(ground);
+
+// ============================================================
+//  ГЕНЕРАЦИЯ ХРУЩЁВОК (процедурно, через InstancedMesh)
+// ============================================================
+
+// Соберём матрицы для инстансов
+const bodyMatrices = [];
+const roofMatrices = [];
+const windowMatrices = [];
+const windowLitMatrices = []; // "горящие" окна — для эмиссии
+const doorMatrices = [];
+const porchLightPositions = [];
+
+// Сначала расставим дома по кольцу с шахматным смещением
+const houseCenters = [];
+for (let i = 0; i < HOUSE_COUNT; i++) {
+  const angle = (i / HOUSE_COUNT) * Math.PI * 2 + rand(-0.15, 0.15);
+  const radius = rand(WORLD_RADIUS * 0.45, WORLD_RADIUS * 0.85);
+  const x = Math.cos(angle) * radius;
+  const z = Math.sin(angle) * radius;
+  // поворот фасадом к центру
+  const rotY = Math.atan2(-x, -z) + rand(-0.2, 0.2);
+  houseCenters.push({ x, z, rotY });
+}
+
+// Для каждого дома — генерируем геометрию
+const dummy = new THREE.Object3D();
+const winGeo = new THREE.PlaneGeometry(0.9, 1.3);
+const winLitGeo = new THREE.PlaneGeometry(0.9, 1.3);
+const bodyGeo = new THREE.BoxGeometry(HOUSE_W, HOUSE_H, HOUSE_D);
+const roofGeo = new THREE.BoxGeometry(HOUSE_W + 0.4, 0.5, HOUSE_D + 0.4);
+const doorGeo = new THREE.BoxGeometry(1.1, 2.1, 0.15);
+
+// Цвета панелей хрущёвок (немного разные оттенки серого/бежевого)
+const bodyColors = [0x8a8a9a, 0x9a8a8a, 0x7a7a8a, 0x8a9a9a, 0xa09a90];
+
+houseCenters.forEach((h, hi) => {
+  const { x, z, rotY } = h;
+  const houseColor = bodyColors[randInt(0, bodyColors.length-1)];
+
+  // Корпус
+  dummy.position.set(x, HOUSE_H/2, z);
+  dummy.rotation.set(0, rotY, 0);
+  dummy.scale.set(1, 1, 1);
+  dummy.updateMatrix();
+  bodyMatrices.push({ matrix: dummy.matrix.clone(), color: houseColor });
+
+  // Крыша (плоская)
+  dummy.position.set(x, HOUSE_H + 0.25, z);
+  dummy.updateMatrix();
+  roofMatrices.push(dummy.matrix.clone());
+
+  // Локальные координаты: дом смотрит фасадом в локальный +Z
+  // (мы повернули его rotY, чтобы +Z смотрел в центр двора)
+  const cosR = Math.cos(rotY);
+  const sinR = Math.sin(rotY);
+
+  // Вспомогательная функция: перевести локальную точку в мировую
+  const toWorld = (lx, ly, lz) => {
+    return new THREE.Vector3(
+      x + lx * cosR + lz * sinR,
+      ly,
+      z - lx * sinR + lz * cosR
+    );
+  };
+
+  // Окна по фасаду (передняя стена, локальный +Z = HOUSE_D/2)
+  // Разбиваем на ENTRANCES подъездов, в каждом WIN_PER_ENTRANCE окон
+  for (let e = 0; e < ENTRANCES; e++) {
+    const entranceX = -HOUSE_W/2 + (e + 0.5) * (HOUSE_W / ENTRANCES);
+    const doorLocalX = entranceX;
+    const doorLocalZ = HOUSE_D/2 + 0.08;
+
+    // Дверь подъезда
+    dummy.position.copy(toWorld(doorLocalX, 1.05, doorLocalZ));
+    dummy.rotation.set(0, rotY, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    doorMatrices.push(dummy.matrix.clone());
+
+    // Фиолетовый свет у подъезда (1 источник на подъезд)
+    const lightPos = toWorld(doorLocalX, 2.0, doorLocalZ + 0.6);
+    porchLightPositions.push(lightPos);
+
+    // Окна подъезда по этажам
+    for (let f = 0; f < FLOORS; f++) {
+      for (let w = 0; w < WIN_PER_ENTRANCE; w++) {
+        // окна вокруг подъезда: смещения по X
+        const wOffsetX = (w - (WIN_PER_ENTRANCE-1)/2) * 1.4;
+        const localX = entranceX + wOffsetX + (w === 0 || w === WIN_PER_ENTRANCE-1 ? 0.5 : 0);
+        // Окна только на фасаде (передняя стена)
+        const localZ = HOUSE_D/2 + 0.06;
+        const localY = 1.5 + f * FLOOR_H;
+
+        // Пропускаем окно над дверью (там обычно нет окна на 1 этаже)
+        if (f === 0 && Math.abs(wOffsetX) < 0.8) continue;
+
+        const worldPos = toWorld(localX, localY, localZ);
+        dummy.position.copy(worldPos);
+        dummy.rotation.set(0, rotY, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+
+        // 60% окон "горят" фиолетовым, 40% тёмные
+        if (rng() < 0.6) {
+          windowLitMatrices.push(dummy.matrix.clone());
+        } else {
+          windowMatrices.push(dummy.matrix.clone());
+        }
+      }
+    }
+  }
+
+  // Окна на торцах (короткие стены, локальный ±X = HOUSE_W/2)
+  for (let side = -1; side <= 1; side += 2) {
+    for (let f = 0; f < FLOORS; f++) {
+      for (let w = 0; w < 2; w++) {
+        const localZ = (w - 0.5) * 2.5;
+        const localX = side * (HOUSE_W/2 + 0.06);
+        const localY = 1.5 + f * FLOOR_H;
+        const worldPos = toWorld(localX, localY, localZ);
+        dummy.position.copy(worldPos);
+        dummy.rotation.set(0, rotY + side * Math.PI/2, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+
+        if (rng() < 0.5) {
+          windowLitMatrices.push(dummy.matrix.clone());
+        } else {
+          windowMatrices.push(dummy.matrix.clone());
+        }
+      }
+    }
+  }
+});
+
+// ---- Инстансим корпусов ----
+const bodyMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff,
+  roughness: 0.9,
+  metalness: 0.05,
+  vertexColors: false
+});
+const bodyMesh = new THREE.InstancedMesh(bodyGeo, bodyMat, bodyMatrices.length);
+bodyMatrices.forEach((b, i) => {
+  bodyMesh.setMatrixAt(i, b.matrix);
+  bodyMesh.setColorAt(i, new THREE.Color(b.color));
+});
+bodyMesh.instanceMatrix.needsUpdate = true;
+bodyMesh.instanceColor.needsUpdate = true;
+scene.add(bodyMesh);
+
+// ---- Крыши ----
+const roofMat = new THREE.MeshStandardMaterial({ color: 0x4a3a5a, roughness: 0.9 });
+const roofMesh = new THREE.InstancedMesh(roofGeo, roofMat, roofMatrices.length);
+roofMatrices.forEach((m, i) => roofMesh.setMatrixAt(i, m));
+roofMesh.instanceMatrix.needsUpdate = true;
+scene.add(roofMesh);
+
+// ---- Тёмные окна ----
+const winMat = new THREE.MeshStandardMaterial({
+  color: 0x1a1a2a,
+  roughness: 0.3,
+  metalness: 0.6,
+  side: THREE.DoubleSide
+});
+const winMesh = new THREE.InstancedMesh(winGeo, winMat, windowMatrices.length);
+windowMatrices.forEach((m, i) => winMesh.setMatrixAt(i, m));
+winMesh.instanceMatrix.needsUpdate = true;
+scene.add(winMesh);
+
+// ---- Горящие фиолетовые окна (эмиссия, БЕЗ источников света) ----
+const winLitMat = new THREE.MeshStandardMaterial({
+  color: 0xcc88ff,
+  emissive: 0xaa55ff,
+  emissiveIntensity: 2.0,
+  roughness: 0.2,
+  metalness: 0.1,
+  side: THREE.DoubleSide
+});
+const winLitMesh = new THREE.InstancedMesh(winLitGeo, winLitMat, windowLitMatrices.length);
+windowLitMatrices.forEach((m, i) => winLitMesh.setMatrixAt(i, m));
+winLitMesh.instanceMatrix.needsUpdate = true;
+scene.add(winLitMesh);
+
+// ---- Двери ----
+const doorMat = new THREE.MeshStandardMaterial({ color: 0x2a1a2a, roughness: 0.8 });
+const doorMesh = new THREE.InstancedMesh(doorGeo, doorMat, doorMatrices.length);
+doorMatrices.forEach((m, i) => doorMesh.setMatrixAt(i, m));
+doorMesh.instanceMatrix.needsUpdate = true;
+scene.add(doorMesh);
+
+// ---- Фиолетовые точечные источники у подъездов ----
+// ВАЖНО: не более ~8 источников одновременно (лимит шейдера в WebGL)
+// Группируем по подъездам, но берём только ближайшие к центру, либо все — если мало
+const MAX_POINT_LIGHTS = 16; // Quest 2 тянет ~16 в шейдере
+const porchLights = [];
+for (let i = 0; i < Math.min(porchLightPositions.length, MAX_POINT_LIGHTS); i++) {
+  const l = new THREE.PointLight(0xaa55ff, 1.8, 8, 2);
+  l.position.copy(porchLightPositions[i]);
+  scene.add(l);
+  porchLights.push(l);
+}
+// Остальные подъезды получат только эмиссивные окна (визуал есть, света нет)
+
+// ============================================================
+//  СУГРОБЫ (InstancedMesh)
+// ============================================================
+const driftCount = 80;
+const driftGeo = new THREE.SphereGeometry(1, 6, 4);
+const driftMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff,
+  roughness: 1,
+  flatShading: true
+});
+const driftMesh = new THREE.InstancedMesh(driftGeo, driftMat, driftCount);
+for (let i = 0; i < driftCount; i++) {
+  const angle = rng() * Math.PI * 2;
+  const radius = rand(WORLD_RADIUS * 0.15, WORLD_RADIUS * 0.95);
+  const x = Math.cos(angle) * radius;
+  const z = Math.sin(angle) * radius;
+  const r = rand(0.5, 1.8);
+  const h = r * rand(0.4, 0.7);
+
+  // Проверяем, что сугроб не внутри дома
+  let ok = true;
+  for (const hc of houseCenters) {
+    const dx = x - hc.x, dz = z - hc.z;
+    if (dx*dx + dz*dz < 8*8) { ok = false; break; }
+  }
+  if (!ok) {
+    // сдвигаем в центр
+    dummy.position.set(x*0.3, h*0.3, z*0.3);
+  } else {
+    dummy.position.set(x, h*0.3, z);
+  }
+  dummy.rotation.set(0, rng()*Math.PI*2, 0);
+  dummy.scale.set(r, h/r, r);
+  dummy.updateMatrix();
+  driftMesh.setMatrixAt(i, dummy.matrix);
+}
+driftMesh.instanceMatrix.needsUpdate = true;
+scene.add(driftMesh);
+
+// ============================================================
+//  СНЕГОПАД (Points + шейдер-подобное обновление)
+// ============================================================
+const SNOW_COUNT = 1200;
+const snowGeo = new THREE.BufferGeometry();
+const snowPos = new Float32Array(SNOW_COUNT * 3);
+const snowVel = new Float32Array(SNOW_COUNT);
+for (let i = 0; i < SNOW_COUNT; i++) {
+  snowPos[i*3]   = (Math.random()-0.5) * 50;
+  snowPos[i*3+1] = Math.random() * 18;
+  snowPos[i*3+2] = (Math.random()-0.5) * 50;
+  snowVel[i] = 1.2 + Math.random() * 1.8;
+}
+snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPos, 3));
+
+// текстура-снежинка
+const snowTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 32;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(16,16,0,16,16,16);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.5, 'rgba(255,255,255,0.7)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,32,32);
+  return new THREE.CanvasTexture(c);
+})();
+
+const snowMat = new THREE.PointsMaterial({
+  size: 0.14,
+  map: snowTex,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  color: 0xffffff,
+  sizeAttenuation: true
+});
+const snow = new THREE.Points(snowGeo, snowMat);
+scene.add(snow);
+
+// ============================================================
+//  VR КОНТРОЛЛЕРЫ + РИГ ИГРОКА
+// ============================================================
+const player = new THREE.Group();
+player.position.set(0, 0, 0); // local-floor: пол в Y=0
+scene.add(player);
+
+camera.position.set(0, 1.6, 0);
+player.add(camera);
+
+const controllerModelFactory = new XRControllerModelFactory();
+const controllers = [];
+
+for (let i = 0; i < 2; i++) {
+  const controller = renderer.xr.getController(i);
+  controller.userData.index = i;
+  controller.userData.gamepad = null;
+
+  // луч
+  const ray = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0,0,0),
+      new THREE.Vector3(0,0,-1)
+    ]),
+    new THREE.LineBasicMaterial({ color: 0xb37aff, transparent: true, opacity: 0.5 })
+  );
+  ray.scale.z = 3;
+  controller.add(ray);
+
+  const grip = renderer.xr.getControllerGrip(i);
+  grip.add(controllerModelFactory.createControllerModel(grip));
+
+  controller.addEventListener('connected', (e) => {
+    controller.userData.gamepad = e.data.gamepad;
+  });
+  controller.addEventListener('disconnected', () => {
+    controller.userData.gamepad = null;
+  });
+
+  scene.add(controller);
+  controllers.push(controller);
+}
+
+// ============================================================
+//  КЛАВИАТУРА (для отладки на ПК)
+// ============================================================
+const keys = {};
+window.addEventListener('keydown', e => keys[e.code] = true);
+window.addEventListener('keyup', e => keys[e.code] = false);
+
+// ============================================================
+//  АНИМАЦИЯ
+// ============================================================
+const clock = new THREE.Clock();
+let time = 0;
+
+// границы движения
+const MOVE_BOUNDS = WORLD_RADIUS - 1;
+
+function animate() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  time += dt;
+
+  // ---- Снег ----
+  const pos = snowGeo.attributes.position.array;
+  for (let i = 0; i < SNOW_COUNT; i++) {
+    pos[i*3+1] -= snowVel[i] * dt;
+    pos[i*3]   += Math.sin(time * 0.6 + i) * 0.015;
+    pos[i*3+2] += Math.cos(time * 0.4 + i) * 0.015;
+    if (pos[i*3+1] < 0) {
+      pos[i*3+1] = 18 + Math.random() * 4;
+      pos[i*3]   = (Math.random()-0.5) * 50;
+      pos[i*3+2] = (Math.random()-0.5) * 50;
+    }
+  }
+  snowGeo.attributes.position.needsUpdate = true;
+
+  // ---- Мерцание фиолетовых окон (эмиссия) ----
+  winLitMat.emissiveIntensity = 1.8 + Math.sin(time * 2.5) * 0.4;
+
+  // ---- Мерцание подъездных ламп ----
+  porchLights.forEach((l, i) => {
+    l.intensity = 1.5 + Math.sin(time * 3 + i * 1.3) * 0.5;
+  });
+
+  // ---- VR: движение с левого стика ----
+  controllers.forEach(c => {
+    const gp = c.userData.gamepad;
+    if (!gp) return;
+    const axes = gp.axes;
+    // left thumbstick: axes[2] = X, axes[3] = Y (на Quest 2)
+    let mx = axes[2] || 0;
+    let my = axes[3] || 0;
+    if (Math.abs(mx) < 0.15) mx = 0;
+    if (Math.abs(my) < 0.15) my = 0;
+    if (mx === 0 && my === 0) return;
+
+    // Направление взгляда из камеры
+    const q = camera.getWorldQuaternion(new THREE.Quaternion());
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    forward.y = 0; forward.normalize();
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+    right.y = 0; right.normalize();
+
+    const speed = 3.2 * dt;
+    // -my: вперёд когда стик вверх (my < 0 в WebXR)
+    player.position.addScaledVector(forward, -my * speed);
+    player.position.addScaledVector(right, mx * speed);
+
+    // границы
+    const d = Math.hypot(player.position.x, player.position.z);
+    if (d > MOVE_BOUNDS) {
+      player.position.x *= MOVE_BOUNDS / d;
+      player.position.z *= MOVE_BOUNDS / d;
+    }
+  });
+
+  // ---- ПК отладка (WASD) ----
+  if (!renderer.xr.isPresenting) {
+    const q = camera.getWorldQuaternion(new THREE.Quaternion());
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    forward.y = 0; forward.normalize();
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+    right.y = 0; right.normalize();
+    const sp = 0.08;
+    if (keys['KeyW']) player.position.addScaledVector(forward, sp);
+    if (keys['KeyS']) player.position.addScaledVector(forward, -sp);
+    if (keys['KeyA']) player.position.addScaledVector(right, -sp);
+    if (keys['KeyD']) player.position.addScaledVector(right, sp);
+    const d = Math.hypot(player.position.x, player.position.z);
+    if (d > MOVE_BOUNDS) {
+      player.position.x *= MOVE_BOUNDS / d;
+      player.position.z *= MOVE_BOUNDS / d;
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+
+renderer.setAnimationLoop(animate);
+
+// ============================================================
+//  RESIZE
+// ============================================================
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ============================================================
+//  ПОДСКАЗКА
+// ============================================================
+console.log(
+  `%c Зимний двор сгенерирован. SEED=${SEED}`,
+  'color: #b37aff; font-size: 14px; font-weight: bold;'
+);
+console.log(`Домов: ${HOUSE_COUNT}, подъездов: ${porchLightPositions.length}, ` +
+            `окон: ${windowMatrices.length + windowLitMatrices.length}, ` +
+            `снежинок: ${SNOW_COUNT}, инстансов сугробов: ${driftCount}`);
+</script>
+</body>
+</html>
